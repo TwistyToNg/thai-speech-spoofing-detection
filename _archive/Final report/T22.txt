@@ -1,0 +1,562 @@
+import numpy as np
+import gc
+
+def add_noise(x, noise_level_range=(0.0001, 0.001)):
+    """เพิ่ม Gaussian noise ที่ระดับต่ำ (30-40 dB SNR)"""
+    noise_level = np.random.uniform(*noise_level_range)
+    noise = np.random.normal(0, noise_level, x.shape)
+    return x + noise
+
+def time_mask(x, max_masks=2):
+    """สร้าง time masking ตามเทคนิค FreqAugment"""
+    result = x.copy()
+    time_axis_length = x.shape[0]  # แก้ไขการเข้าถึง shape
+
+    # จำนวนการมาสก์
+    num_masks = np.random.randint(1, max_masks + 1)
+
+    for i in range(num_masks):
+        mask_length = np.random.randint(1, max(2, int(time_axis_length * 0.15)))  # มาสก์ไม่เกิน 15% ของความยาว
+        mask_start = np.random.randint(0, time_axis_length - mask_length + 1)
+        result[mask_start:mask_start + mask_length, :, :] = 0
+
+    return result
+
+def freq_mask(x, max_masks=2):
+    """สร้าง frequency masking ตามเทคนิค FreqAugment"""
+    result = x.copy()
+    freq_axis_length = x.shape[1]  # แก้ไขการเข้าถึง shape
+
+    # จำนวนการมาสก์
+    num_masks = np.random.randint(1, max_masks + 1)
+
+    for i in range(num_masks):
+        mask_length = np.random.randint(1, max(2, int(freq_axis_length * 0.15)))  # มาสก์ไม่เกิน 15% ของความกว้าง
+        mask_start = np.random.randint(0, freq_axis_length - mask_length + 1)
+        result[:, mask_start:mask_start + mask_length, :] = 0
+
+    return result
+
+def mixup_data(x, y, alpha=0.1):
+    """สร้างข้อมูลแบบ mixup โดยค่า alpha ที่น้อยลงจะทำให้มีความแตกต่างระหว่างคลาสมากขึ้น"""
+    indices = np.random.permutation(len(x))
+    shuffled_x = x[indices]
+    shuffled_y = y[indices]
+
+    # สร้างค่า lambda จาก Beta distribution
+    lam = np.random.beta(alpha, alpha, size=(len(x), 1, 1, 1))
+
+    # ผสมข้อมูล
+    mixed_x = lam * x + (1 - lam) * shuffled_x
+
+    # ผสม labels
+    lam_flat = lam.flatten()
+    mixed_y = np.zeros_like(y)
+    for i in range(len(y)):
+        # ถ้า lambda > 0.5 จะเลือก label เดิม ไม่เช่นนั้นจะเลือก label สลับ
+        mixed_y[i] = y[i] if lam_flat[i] > 0.5 else shuffled_y[i]
+
+    return mixed_x, mixed_y
+
+def augment_data(X, y, max_samples=15000):
+    """สร้างชุดข้อมูลเพิ่มด้วยเทคนิคต่างๆ โดยแก้ไขปัญหา RAM ไม่พอ"""
+    print("กำลังทำ Data Augmentation แบบแก้ไขปัญหา RAM...")
+
+    # จำกัดจำนวนตัวอย่างเพื่อลดการใช้ RAM
+    if len(X) > max_samples:
+        print(f"จำกัดจำนวนตัวอย่างจาก {len(X)} เป็น {max_samples} เพื่อลดการใช้ RAM")
+        indices = np.random.choice(len(X), max_samples, replace=False)
+        X = X[indices]
+        y = y[indices]
+
+    # กำหนดขนาด batch เพื่อประหยัด RAM
+    batch_size = 5000
+
+    # สร้างพื้นที่สำหรับเก็บข้อมูลล่วงหน้า
+    # คาดการณ์ขนาดผลลัพธ์ประมาณ: ข้อมูลเดิม + noise + time mask + freq mask + mixup = 5 เท่า
+    estimated_size = min(len(X) * 5, 50000)
+    X_result = np.zeros((estimated_size,) + X.shape[1:], dtype=X.dtype)
+    y_result = np.zeros(estimated_size, dtype=y.dtype)
+    current_idx = 0
+
+    # 1. เก็บข้อมูลเดิม
+    print("1. เก็บข้อมูลเดิม...")
+    X_result[:len(X)] = X
+    y_result[:len(y)] = y
+    current_idx += len(X)
+
+    # 2. เพิ่ม noise (batch by batch)
+    print("2. เพิ่ม noise ความเข้มต่ำ...")
+    for i in range(0, len(X), batch_size):
+        batch = X[i:i+batch_size]
+        # ตรวจสอบว่ามีพื้นที่พอไหม
+        if current_idx + len(batch) > len(X_result):
+            # ขยายพื้นที่ถ้าไม่พอ
+            X_result = np.vstack([X_result, np.zeros((batch_size,) + X.shape[1:], dtype=X.dtype)])
+            y_result = np.append(y_result, np.zeros(batch_size, dtype=y.dtype))
+
+        # ทำ noise augmentation
+        batch_noise = np.array([add_noise(x, noise_level_range=(0.0001, 0.001)) for x in batch])
+        X_result[current_idx:current_idx+len(batch)] = batch_noise
+        y_result[current_idx:current_idx+len(batch)] = y[i:i+batch_size]
+        current_idx += len(batch)
+
+        if i % 1000 == 0 or i + batch_size >= len(X):
+            print(f"  เพิ่ม noise แล้ว {min(i + batch_size, len(X))}/{len(X)} ตัวอย่าง")
+
+        # ล้าง memory
+        del batch_noise
+        gc.collect()
+
+    # 3. Time masking เฉพาะตัวอย่าง Spoof (batch by batch)
+    print("3. ทำ time masking เฉพาะตัวอย่าง Spoof...")
+    spoof_indices = np.where(y == 1)[0]
+    for i in range(0, len(spoof_indices), batch_size):
+        batch_indices = spoof_indices[i:i+batch_size]
+        batch = X[batch_indices]
+
+        # ตรวจสอบว่ามีพื้นที่พอไหม
+        if current_idx + len(batch) > len(X_result):
+            # ขยายพื้นที่ถ้าไม่พอ
+            X_result = np.vstack([X_result, np.zeros((batch_size,) + X.shape[1:], dtype=X.dtype)])
+            y_result = np.append(y_result, np.zeros(batch_size, dtype=y.dtype))
+
+        # ทำ time masking
+        batch_masked = np.array([time_mask(x) for x in batch])
+        X_result[current_idx:current_idx+len(batch)] = batch_masked
+        y_result[current_idx:current_idx+len(batch)] = np.ones(len(batch), dtype=y.dtype)
+        current_idx += len(batch)
+
+        if i % 1000 == 0 or i + batch_size >= len(spoof_indices):
+            print(f"  ทำ time masking แล้ว {min(i + batch_size, len(spoof_indices))}/{len(spoof_indices)} ตัวอย่าง")
+
+        # ล้าง memory
+        del batch_masked
+        gc.collect()
+
+    # 4. Frequency masking เฉพาะตัวอย่าง Spoof (batch by batch)
+    print("4. ทำ frequency masking เฉพาะตัวอย่าง Spoof...")
+    for i in range(0, len(spoof_indices), batch_size):
+        batch_indices = spoof_indices[i:i+batch_size]
+        batch = X[batch_indices]
+
+        # ตรวจสอบว่ามีพื้นที่พอไหม
+        if current_idx + len(batch) > len(X_result):
+            # ขยายพื้นที่ถ้าไม่พอ
+            X_result = np.vstack([X_result, np.zeros((batch_size,) + X.shape[1:], dtype=X.dtype)])
+            y_result = np.append(y_result, np.zeros(batch_size, dtype=y.dtype))
+
+        # ทำ frequency masking
+        batch_masked = np.array([freq_mask(x) for x in batch])
+        X_result[current_idx:current_idx+len(batch)] = batch_masked
+        y_result[current_idx:current_idx+len(batch)] = np.ones(len(batch), dtype=y.dtype)
+        current_idx += len(batch)
+
+        if i % 1000 == 0 or i + batch_size >= len(spoof_indices):
+            print(f"  ทำ frequency masking แล้ว {min(i + batch_size, len(spoof_indices))}/{len(spoof_indices)} ตัวอย่าง")
+
+        # ล้าง memory
+        del batch_masked
+        gc.collect()
+
+    # 5. Mixup แบบจำกัดจำนวน (batch by batch)
+    print("5. ทำ mixup แบบจำกัดจำนวน...")
+    # สุ่มเลือกตัวอย่างจำนวนน้อยลงเพื่อทำ mixup
+    mixup_size = min(len(X), 2000)  # จำกัดจำนวนตัวอย่างที่จะทำ mixup
+    mixup_indices = np.random.choice(len(X), mixup_size, replace=False)
+    X_for_mixup = X[mixup_indices]
+    y_for_mixup = y[mixup_indices]
+
+    for i in range(0, len(X_for_mixup), batch_size):
+        batch_X = X_for_mixup[i:i+batch_size]
+        batch_y = y_for_mixup[i:i+batch_size]
+
+        # ตรวจสอบว่ามีพื้นที่พอไหม
+        if current_idx + len(batch_X) > len(X_result):
+            # ขยายพื้นที่ถ้าไม่พอ
+            X_result = np.vstack([X_result, np.zeros((batch_size,) + X.shape[1:], dtype=X.dtype)])
+            y_result = np.append(y_result, np.zeros(batch_size, dtype=y.dtype))
+
+        # ทำ mixup
+        batch_mixed_X, batch_mixed_y = mixup_data(batch_X, batch_y, alpha=0.1)
+        X_result[current_idx:current_idx+len(batch_X)] = batch_mixed_X
+        y_result[current_idx:current_idx+len(batch_X)] = batch_mixed_y
+        current_idx += len(batch_X)
+
+        if i % 1000 == 0 or i + batch_size >= len(X_for_mixup):
+            print(f"  ทำ mixup แล้ว {min(i + batch_size, len(X_for_mixup))}/{len(X_for_mixup)} ตัวอย่าง")
+
+        # ล้าง memory
+        del batch_mixed_X, batch_mixed_y
+        gc.collect()
+
+    # ตัดข้อมูลให้พอดีกับที่ใช้จริง
+    X_result = X_result[:current_idx]
+    y_result = y_result[:current_idx]
+
+    # สับลำดับข้อมูล
+    print("กำลังสับลำดับข้อมูล...")
+    indices = np.random.permutation(len(X_result))
+    X_result = X_result[indices]
+    y_result = y_result[indices]
+
+    print("สร้าง augmented data เสร็จสิ้น")
+    print(f"ขนาดชุดข้อมูลเดิม: {len(X)}, ขนาดหลัง augment: {len(X_result)}")
+    print(f"การกระจายคลาสหลัง augment - Bonafide: {np.sum(y_result == 0)}, Spoof: {np.sum(y_result == 1)}")
+
+    # เรียก garbage collector อีกครั้งเพื่อให้แน่ใจว่าหน่วยความจำถูกคืน
+    gc.collect()
+
+    return X_result, y_result
+
+# ประยุกต์ใช้ data augmentation กับชุดข้อมูลฝึกอบรม
+X_train, y_train = augment_data(X_train, y_train)
+
+import numpy as np
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers
+import matplotlib.pyplot as plt
+from sklearn.metrics import confusion_matrix, roc_curve, auc
+import seaborn as sns
+import os
+import time
+
+# ปิดคำเตือนที่ไม่จำเป็น
+import warnings
+warnings.filterwarnings('ignore')
+
+# ฟังก์ชันสร้างโมเดล - เพื่อให้สามารถสร้างโมเดลเดิมได้เมื่อต้องการโหลด weights
+def create_model(input_shape):
+    """สร้างโมเดลตามสถาปัตยกรรมเดิม"""
+    inputs = keras.Input(shape=input_shape)
+
+    # --- Feature Extraction with Residual Connections ---
+    # Block 1
+    x = layers.Conv2D(64, kernel_size=(3, 3), padding='same')(inputs)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation('relu')(x)
+    x = layers.MaxPooling2D(pool_size=(2, 2))(x)
+
+    # Block 2 with residual connection
+    residual = x
+    x = layers.Conv2D(64, kernel_size=(3, 3), padding='same')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation('relu')(x)
+    x = layers.Conv2D(64, kernel_size=(3, 3), padding='same')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Add()([x, residual])  # Residual connection
+    x = layers.Activation('relu')(x)
+    x = layers.MaxPooling2D(pool_size=(2, 2))(x)
+
+    # Block 3 with residual connection
+    residual = layers.Conv2D(128, kernel_size=(1, 1), padding='same')(x)  # ปรับขนาด dimension
+    x = layers.Conv2D(128, kernel_size=(3, 3), padding='same')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation('relu')(x)
+    x = layers.Conv2D(128, kernel_size=(3, 3), padding='same')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Add()([x, residual])  # Residual connection
+    x = layers.Activation('relu')(x)
+    x = layers.MaxPooling2D(pool_size=(2, 2))(x)
+
+    # Block 4 with residual connection
+    residual = layers.Conv2D(256, kernel_size=(1, 1), padding='same')(x)  # ปรับขนาด dimension
+    x = layers.Conv2D(256, kernel_size=(3, 3), padding='same')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation('relu')(x)
+    x = layers.Conv2D(256, kernel_size=(3, 3), padding='same')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Add()([x, residual])  # Residual connection
+    x = layers.Activation('relu')(x)
+    x = layers.MaxPooling2D(pool_size=(2, 2))(x)
+
+    # Global pooling และสกัดฟีเจอร์
+    x = layers.GlobalAveragePooling2D()(x)  # ใช้ Global Average Pooling แทน Flatten
+
+    # Dense layers
+    x = layers.Dense(256)(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation('relu')(x)
+    x = layers.Dropout(0.5)(x)
+
+    # Output layer
+    outputs = layers.Dense(2, activation='softmax')(x)
+
+    model = keras.Model(inputs=inputs, outputs=outputs)
+
+    # Compile
+    model.compile(
+        optimizer=keras.optimizers.Adam(learning_rate=0.001),
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy']
+    )
+
+    return model
+
+# ฟังก์ชันสำหรับโหลดเฉพาะ weights ของโมเดล
+def load_weights_only(weights_path, input_shape):
+    """สร้างโมเดลใหม่แล้วโหลดเฉพาะ weights"""
+    try:
+        # สร้างโมเดลใหม่ตามโครงสร้างเดิม
+        model = create_model(input_shape)
+
+        # ลองโหลด weights โดยตรง
+        model.load_weights(weights_path)
+        print(f"โหลด weights จาก {weights_path} เรียบร้อยแล้ว")
+        return model
+    except Exception as e:
+        # ในกรณีที่ไม่สามารถโหลด weights ได้โดยตรง
+        print(f"มีปัญหาในการโหลด weights จาก {weights_path}: {e}")
+        print("กำลังพยายามแก้ไขปัญหา...")
+
+        # สร้างโมเดลและลองเรียกใช้โมเดลกับข้อมูลสั้นๆ ก่อนเพื่อให้มีการสร้าง variables
+        model = create_model(input_shape)
+        dummy_input = np.zeros((1,) + input_shape)
+        _ = model.predict(dummy_input, verbose=0)
+
+        # ลองโหลด weights อีกครั้ง
+        try:
+            model.load_weights(weights_path)
+            print(f"โหลด weights จาก {weights_path} เรียบร้อยแล้ว (หลังจากแก้ไขปัญหา)")
+            return model
+        except Exception as e2:
+            print(f"ไม่สามารถโหลด weights ได้: {e2}")
+            print("จะใช้โมเดลที่มี weights เริ่มต้น")
+            return model
+
+# ฟังก์ชันสำหรับการทดสอบโมเดลแบบแบ่ง batch
+def evaluate_in_batches(model, X, y, batch_size=32, verbose=1):
+    """ประเมินผลโมเดลกับชุดข้อมูลขนาดใหญ่โดยแบ่งเป็นแบตช์"""
+    n_samples = X.shape[0]
+    n_batches = (n_samples + batch_size - 1) // batch_size  # Ceiling division
+
+    total_loss = 0
+    total_accuracy = 0
+    total_samples = 0
+
+    start_time = time.time()
+
+    for i in range(n_batches):
+        start_idx = i * batch_size
+        end_idx = min((i + 1) * batch_size, n_samples)
+
+        X_batch = X[start_idx:end_idx]
+        y_batch = y[start_idx:end_idx]
+
+        batch_loss, batch_accuracy = model.evaluate(X_batch, y_batch, verbose=0)
+        batch_size_actual = end_idx - start_idx
+        total_loss += batch_loss * batch_size_actual
+        total_accuracy += batch_accuracy * batch_size_actual
+        total_samples += batch_size_actual
+
+        # แสดงความคืบหน้า
+        if verbose > 0 and ((i + 1) % 10 == 0 or (i + 1) == n_batches):
+            elapsed = time.time() - start_time
+            eta = (elapsed / (i + 1)) * (n_batches - i - 1)
+            print(f"ประเมินแบตช์ {i+1}/{n_batches} - accuracy: {batch_accuracy:.4f} - elapsed: {elapsed:.1f}s - ETA: {eta:.1f}s")
+
+    # คำนวณค่าเฉลี่ยถ่วงน้ำหนัก
+    avg_loss = total_loss / total_samples
+    avg_accuracy = total_accuracy / total_samples
+
+    print(f"\nเวลาที่ใช้ทั้งหมด: {time.time() - start_time:.1f} วินาที")
+
+    return avg_loss, avg_accuracy
+
+# ฟังก์ชันสำหรับทำนายแบบแบ่ง batch
+def predict_in_batches(model, X, batch_size=32, verbose=1):
+    """ทำนายข้อมูลขนาดใหญ่โดยแบ่งเป็นแบตช์"""
+    n_samples = X.shape[0]
+    n_batches = (n_samples + batch_size - 1) // batch_size  # Ceiling division
+
+    # สร้าง array สำหรับเก็บผลลัพธ์
+    # ทำนายแบตช์แรกเพื่อให้รู้ shape ของ output
+    first_batch = X[:min(batch_size, n_samples)]
+    first_preds = model.predict(first_batch, verbose=0)
+
+    # สร้าง array ที่มีขนาดถูกต้อง
+    all_predictions = np.zeros((n_samples,) + first_preds.shape[1:], dtype=first_preds.dtype)
+    all_predictions[:min(batch_size, n_samples)] = first_preds
+
+    start_time = time.time()
+
+    # ทำนายแบตช์ที่เหลือ
+    for i in range(1, n_batches):
+        start_idx = i * batch_size
+        end_idx = min((i + 1) * batch_size, n_samples)
+
+        X_batch = X[start_idx:end_idx]
+        batch_predictions = model.predict(X_batch, verbose=0)
+        all_predictions[start_idx:end_idx] = batch_predictions
+
+        # แสดงความคืบหน้า
+        if verbose > 0 and ((i + 1) % 10 == 0 or (i + 1) == n_batches):
+            elapsed = time.time() - start_time
+            eta = (elapsed / (i + 1)) * (n_batches - i - 1)
+            print(f"ทำนายแบตช์ {i+1}/{n_batches} - elapsed: {elapsed:.1f}s - ETA: {eta:.1f}s")
+
+    print(f"\nเวลาที่ใช้ทั้งหมด: {time.time() - start_time:.1f} วินาที")
+
+    return all_predictions
+
+# ฟังก์ชันสำหรับคำนวณ EER และ ROC
+def calculate_eer(y_true, y_score):
+    """คำนวณ Equal Error Rate (EER)"""
+    fpr, tpr, thresholds = roc_curve(y_true, y_score)
+    fnr = 1 - tpr
+
+    # หาจุดที่ FPR และ FNR ใกล้เคียงกันที่สุด
+    eer_threshold = thresholds[np.nanargmin(np.absolute(fnr - fpr))]
+    eer = fpr[np.nanargmin(np.absolute(fnr - fpr))]
+
+    return eer, eer_threshold, fpr, tpr
+
+# ฟังก์ชันสร้างและแสดงกราฟต่างๆ
+def plot_confusion_matrix(y_true, y_pred, title='Confusion Matrix', save_path=None):
+    """สร้างและแสดง confusion matrix"""
+    cm = confusion_matrix(y_true, y_pred)
+
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                xticklabels=['Bonafide (0)', 'Spoof (1)'],
+                yticklabels=['Bonafide (0)', 'Spoof (1)'])
+    plt.xlabel('Predicted')
+    plt.ylabel('True')
+    plt.title(title)
+
+    if save_path:
+        plt.savefig(save_path)
+
+    plt.show()
+
+def plot_roc_curve(fpr, tpr, eer, auc_score, title='Receiver Operating Characteristic', save_path=None):
+    """สร้างและแสดง ROC curve"""
+    plt.figure(figsize=(8, 6))
+    plt.plot(fpr, tpr, color='darkorange', lw=2, label=f'ROC curve (AUC = {auc_score:.3f})')
+    plt.plot([0, 1], [0, 1], color='navy', lw=2, linestyle='--')
+    plt.xlim([0.0, 1.0])
+    plt.ylim([0.0, 1.05])
+    plt.xlabel('False Positive Rate')
+    plt.ylabel('True Positive Rate')
+    plt.title(f'{title} (EER = {eer*100:.2f}%)')
+    plt.legend(loc="lower right")
+
+    # เพิ่มจุด EER
+    plt.plot(eer, 1-eer, 'ro', markersize=8, label=f'EER = {eer*100:.2f}%')
+    plt.legend(loc="lower right")
+    plt.grid(True)
+
+    if save_path:
+        plt.savefig(save_path)
+
+    plt.show()
+
+import numpy as np
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers
+from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint, ReduceLROnPlateau
+import matplotlib.pyplot as plt
+
+# รูปร่างข้อมูล input สำหรับโมเดล
+input_shape = X_train.shape[1:]
+num_classes = 2
+
+model = create_model(input_shape)
+
+# Compile
+model.compile(
+    optimizer=keras.optimizers.Adam(learning_rate=0.001),
+    loss='sparse_categorical_crossentropy',
+    metrics=['accuracy']
+)
+
+# แสดงโครงสร้างโมเดล
+model.summary()
+
+# ระบุ callbacks
+# Early stopping
+early_stopping = EarlyStopping(
+    monitor='val_accuracy',
+    patience=10,
+    restore_best_weights=True,
+    verbose=1
+)
+
+# Model checkpoint
+checkpoint_path = os.path.join(models_dir, 'best_model.h5')
+model_checkpoint = ModelCheckpoint(
+    checkpoint_path,
+    monitor='val_accuracy',
+    save_best_only=True,
+    verbose=1
+)
+
+# Reduce LR on plateau
+reduce_lr = ReduceLROnPlateau(
+    monitor='val_loss',
+    factor=0.2,
+    patience=5,
+    min_lr=0.00001,
+    verbose=1
+)
+
+callbacks = [early_stopping, model_checkpoint, reduce_lr]
+
+# ฝึกโมเดล
+print("\nกำลังเริ่มฝึกโมเดล...")
+history = model.fit(
+    X_train,
+    y_train,
+    epochs=50,
+    batch_size=64,
+    validation_data=(X_val, y_val),
+    callbacks=callbacks,
+    verbose=1
+)
+
+print("\nการฝึกโมเดลเสร็จสิ้น.")
+
+# บันทึกโมเดลสุดท้าย (เฉพาะ weights เท่านั้น)
+weights_path = os.path.join(models_dir, 'final_model.weights.h5')
+model.save_weights(weights_path)
+print(f"บันทึก weights ไปที่ {weights_path}")
+
+# บันทึกข้อมูล history
+history_path = os.path.join(models_dir, 'training_history.npy')
+np.save(history_path, history.history)
+print(f"บันทึกประวัติการฝึกไปที่ {history_path}")
+
+# สร้างกราฟประวัติการฝึก
+plt.figure(figsize=(12, 4))
+
+# กราฟความแม่นยำ
+plt.subplot(1, 2, 1)
+plt.plot(history.history['accuracy'])
+plt.plot(history.history['val_accuracy'])
+plt.title('Model Accuracy')
+plt.ylabel('Accuracy')
+plt.xlabel('Epoch')
+plt.legend(['Train', 'Validation'], loc='lower right')
+
+# กราฟค่า loss
+plt.subplot(1, 2, 2)
+plt.plot(history.history['loss'])
+plt.plot(history.history['val_loss'])
+plt.title('Model Loss')
+plt.ylabel('Loss')
+plt.xlabel('Epoch')
+plt.legend(['Train', 'Validation'], loc='upper right')
+
+plt.tight_layout()
+plt.show()
+
+# แสดงค่าความแม่นยำสูงสุดบนชุดข้อมูล validation
+best_val_acc = max(history.history['val_accuracy'])
+best_val_acc_idx = history.history['val_accuracy'].index(best_val_acc)
+best_val_loss = history.history['val_loss'][best_val_acc_idx]
+
+print(f"ความแม่นยำสูงสุดบนชุดข้อมูล validation: {best_val_acc*100:.2f}%")
+print(f"Loss ที่ความแม่นยำสูงสุด: {best_val_loss:.4f}")
+print(f"Epoch ที่ได้ความแม่นยำสูงสุด: {best_val_acc_idx + 1}")

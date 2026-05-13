@@ -1,0 +1,316 @@
+# ติดตั้ง TTS library ที่ดีกว่า
+!pip install TTS gTTS pydub torch torchaudio --quiet
+
+import os
+import csv
+import numpy as np
+import soundfile as sf
+from gtts import gTTS
+import io
+from pydub import AudioSegment
+from pydub.playback import play
+import random
+
+class BetterThaiTTS:
+    """Thai TTS ที่ใช้งานได้จริง"""
+
+    def __init__(self):
+        print("🎤 Initializing Better Thai TTS...")
+        self.sample_rate = 16000
+        self.target_duration = 4
+
+    def synthesize_google(self, text):
+        """ใช้ Google TTS สำหรับภาษาไทย - เสียงชัดที่สุด"""
+        try:
+            # สร้างเสียงด้วย Google TTS
+            tts = gTTS(text=text, lang='th', slow=False)
+
+            # บันทึกเป็น temporary file
+            audio_buffer = io.BytesIO()
+            tts.write_to_fp(audio_buffer)
+            audio_buffer.seek(0)
+
+            # แปลงเป็น wav format
+            audio_segment = AudioSegment.from_mp3(audio_buffer)
+
+            # แปลงเป็น numpy array
+            audio_array = np.array(audio_segment.get_array_of_samples())
+
+            # Convert to mono if stereo
+            if audio_segment.channels == 2:
+                audio_array = audio_array.reshape((-1, 2))
+                audio_array = audio_array.mean(axis=1)
+
+            # Resample to 16kHz if needed
+            original_rate = audio_segment.frame_rate
+            if original_rate != self.sample_rate:
+                # Simple resampling
+                ratio = self.sample_rate / original_rate
+                new_length = int(len(audio_array) * ratio)
+                audio_array = np.interp(
+                    np.linspace(0, len(audio_array), new_length),
+                    np.arange(len(audio_array)),
+                    audio_array
+                )
+
+            # Adjust to target duration
+            target_length = self.sample_rate * self.target_duration
+            if len(audio_array) > target_length:
+                audio_array = audio_array[:target_length]
+            else:
+                audio_array = np.pad(audio_array, (0, target_length - len(audio_array)))
+
+            # Normalize
+            audio_array = audio_array.astype(np.float32)
+            if np.max(np.abs(audio_array)) > 0:
+                audio_array = audio_array / np.max(np.abs(audio_array)) * 0.8
+
+            return audio_array
+
+        except Exception as e:
+            print(f"Google TTS failed: {e}")
+            return None
+
+    def synthesize_coqui(self, text):
+        """ใช้ Coqui TTS สำหรับภาษาไทย"""
+        try:
+            from TTS.api import TTS
+
+            # ใช้ multilingual model ที่รองรับไทย
+            tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2")
+
+            # Generate audio
+            audio = tts.tts(text=text, language="th")
+
+            # Process audio
+            audio = np.array(audio, dtype=np.float32)
+
+            # Adjust to target specs
+            target_length = self.sample_rate * self.target_duration
+            if len(audio) > target_length:
+                audio = audio[:target_length]
+            else:
+                audio = np.pad(audio, (0, target_length - len(audio)))
+
+            return audio
+
+        except Exception as e:
+            print(f"Coqui TTS failed: {e}")
+            return None
+
+    def synthesize(self, text, method="google"):
+        """สังเคราะห์เสียงไทย - ลองหลายวิธี"""
+
+        if method == "google":
+            audio = self.synthesize_google(text)
+            if audio is not None:
+                return audio
+
+        # Fallback to Coqui
+        print("Trying Coqui TTS...")
+        audio = self.synthesize_coqui(text)
+        if audio is not None:
+            return audio
+
+        print("❌ All TTS methods failed")
+        return None
+
+def apply_attack_modifications(audio, attack_type):
+    """ใส่เอฟเฟคตาม attack type บนเสียงจริง"""
+    if audio is None:
+        return None
+
+    # เก็บเสียงต้นฉบับ
+    original_audio = audio.copy()
+
+    # Attack-specific modifications
+    if attack_type in ["A01", "A16"]:
+        # Neural TTS artifacts
+        noise = np.random.normal(0, 0.01, len(audio))
+        audio = audio + noise
+
+    elif attack_type == "A02":
+        # Vocoder effects
+        t = np.linspace(0, len(audio)/16000, len(audio))
+        buzz = np.sin(2 * np.pi * 120 * t) * 0.03
+        audio = audio + buzz
+
+    elif attack_type == "A03":
+        # Unit selection concatenation
+        segment_size = 8000  # 0.5 sec
+        for i in range(0, len(audio), segment_size):
+            end = min(i + segment_size, len(audio))
+            audio[i:end] *= random.uniform(0.9, 1.1)
+
+    elif attack_type == "A04":
+        # Statistical parametric
+        audio = audio + np.random.normal(0, 0.005, len(audio))
+
+    elif attack_type == "A07":
+        # FastPitch-style
+        audio = audio * (1 + np.sin(np.linspace(0, 20*np.pi, len(audio))) * 0.02)
+
+    elif attack_type == "A08":
+        # Tacotron-style attention artifacts
+        if random.random() < 0.3:
+            repeat_start = random.randint(0, len(audio)//2)
+            repeat_len = random.randint(1000, 3000)
+            repeat_end = min(repeat_start + repeat_len, len(audio))
+            audio[repeat_start:repeat_end] += original_audio[repeat_start:repeat_end] * 0.2
+
+    elif attack_type == "A09":
+        # VITS-style flow artifacts
+        from scipy import signal
+        b, a = signal.butter(2, 0.7, 'low')
+        smoothed = signal.filtfilt(b, a, audio)
+        audio = audio * 0.8 + smoothed * 0.2
+
+    elif attack_type == "A10":
+        # Advanced neural TTS
+        pitch_shift = random.uniform(0.95, 1.05)
+        if pitch_shift != 1.0:
+            indices = np.round(np.arange(0, len(audio), pitch_shift)).astype(int)
+            indices = indices[indices < len(audio)]
+            if len(indices) > 0:
+                shifted = audio[indices]
+                if len(shifted) < len(audio):
+                    audio = np.pad(shifted, (0, len(audio) - len(shifted)))
+                else:
+                    audio = shifted[:len(audio)]
+
+    elif attack_type == "A11":
+        # WaveNet-style autoregressive
+        delayed = np.roll(audio, 20)
+        audio = audio * 0.9 + delayed * 0.1
+
+    elif attack_type == "A12":
+        # Advanced vocoder
+        hf_noise = np.random.normal(0, 0.008, len(audio))
+        from scipy import signal
+        b, a = signal.butter(2, 0.5, 'high')
+        hf_filtered = signal.filtfilt(b, a, hf_noise)
+        audio = audio + hf_filtered
+
+    # Normalize
+    if np.max(np.abs(audio)) > 0:
+        audio = audio / np.max(np.abs(audio)) * 0.8
+
+    return audio
+
+def generate_real_thai_spoofing_dataset():
+    """สร้าง dataset เสียงภาษาไทยจริง"""
+
+    # Configuration
+    output_folder = "/content/drive/MyDrive/NIDA/IS/thai_tts_attacks_16khz"
+    samples_per_attack = 50
+    attack_types = ["A01", "A02", "A03", "A04", "A07", "A08", "A09", "A10", "A11", "A12", "A16"]
+
+    # ข้อความภาษาไทยที่หลากหลาย
+    thai_texts = [
+        "สวัสดีครับ ผมชื่อสมชาย วันนี้อากาศดีมาก",
+        "ขอบคุณสำหรับการช่วยเหลือในวันนี้",
+        "การรักษาความปลอดภัยเป็นเรื่องสำคัญมาก",
+        "เทคโนโลยีเปลี่ยนแปลงชีวิตของเราอย่างมาก",
+        "ระบบรู้จำเสียงพูดมีประโยชน์ในชีวิตประจำวัน",
+        "การป้องกันการปลอมแปลงเสียงเป็นเรื่องจำเป็น",
+        "วิทยาศาสตร์คอมพิวเตอร์เป็นสาขาที่น่าสนใจ",
+        "ปัญญาประดิษฐ์กำลังพัฒนาอย่างรวดเร็ว",
+        "การวิจัยต้องอาศัยข้อมูลที่ถูกต้องแม่นยำ",
+        "ความก้าวหน้าทางเทคโนโลยีช่วยให้ชีวิตสะดวกขึ้น"
+    ]
+
+    # สร้าง TTS instance
+    tts = BetterThaiTTS()
+
+    # สร้าง output directory
+    os.makedirs(output_folder, exist_ok=True)
+
+    # ทดสอบการสังเคราะห์เสียงก่อน
+    print("🔍 Testing Thai TTS...")
+    test_audio = tts.synthesize("สวัสดีครับ ทดสอบเสียงภาษาไทย")
+    if test_audio is None:
+        print("❌ TTS test failed!")
+        return
+    else:
+        print("✅ TTS test successful!")
+        # บันทึกไฟล์ทดสอบ
+        sf.write(os.path.join(output_folder, "tts_test.wav"), test_audio, 16000)
+
+    metadata = []
+    total_generated = 0
+
+    print(f"\n🚀 Starting Real Thai TTS Dataset Generation...")
+    print(f"📁 Output: {output_folder}")
+    print(f"🎯 Target: {len(attack_types)} × {samples_per_attack} = {len(attack_types) * samples_per_attack} samples")
+    print("="*60)
+
+    for attack_idx, attack_type in enumerate(attack_types):
+        attack_dir = os.path.join(output_folder, attack_type)
+        os.makedirs(attack_dir, exist_ok=True)
+
+        print(f"\n[{attack_idx+1}/{len(attack_types)}] 🎤 Generating {attack_type}...")
+        successful = 0
+
+        for i in range(samples_per_attack):
+            text = thai_texts[i % len(thai_texts)]
+
+            # สังเคราะห์เสียงไทย
+            audio = tts.synthesize(text)
+
+            if audio is not None:
+                # ใส่เอฟเฟคตาม attack type
+                processed_audio = apply_attack_modifications(audio, attack_type)
+
+                if processed_audio is not None:
+                    # บันทึกไฟล์
+                    filename = f"{attack_type}_sample_{i+1:03d}.wav"
+                    filepath = os.path.join(attack_dir, filename)
+                    sf.write(filepath, processed_audio, 16000)
+
+                    # เพิ่ม metadata
+                    metadata.append({
+                        "attack_type": attack_type,
+                        "filename": f"{attack_type}/{filename}",
+                        "sample_rate": 16000,
+                        "duration_sec": 4,
+                        "text": text,
+                        "sample_id": i+1,
+                        "tts_method": "google_tts"
+                    })
+
+                    successful += 1
+                    total_generated += 1
+
+                    if (i + 1) % 10 == 0:
+                        print(f"  ✅ {i+1}/{samples_per_attack}")
+            else:
+                print(f"  ⚠️ Failed to generate sample {i+1}")
+
+        print(f"  📊 {attack_type}: {successful}/{samples_per_attack} successful")
+
+    # บันทึก metadata
+    if metadata:
+        metadata_path = os.path.join(output_folder, "metadata.csv")
+        with open(metadata_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=metadata[0].keys())
+            writer.writeheader()
+            writer.writerows(metadata)
+
+        print(f"\n🎉 Dataset generation completed!")
+        print(f"📊 Total samples: {total_generated}")
+        print(f"💾 Metadata: metadata.csv")
+        print(f"🎵 Test file: tts_test.wav (ลองฟังดูได้)")
+
+        return output_folder, total_generated
+    else:
+        print("❌ No samples generated!")
+        return None, 0
+
+# รันการสร้าง dataset
+if __name__ == "__main__":
+    output_path, total = generate_real_thai_spoofing_dataset()
+    if total > 0:
+        print(f"\n✅ สำเร็จ! สร้างเสียงภาษาไทยจริง {total} ไฟล์")
+        print(f"📁 ตำแหน่ง: {output_path}")
+    else:
+        print("❌ การสร้าง dataset ล้มเหลว")
