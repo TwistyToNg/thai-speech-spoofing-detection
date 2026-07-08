@@ -1,29 +1,48 @@
-# Thai Speech Spoofing Detection leveraging Deep Feature Analysis
+# Thai Speech Spoofing Detection
 
-This repository contains the Research and Implementation for my Independent Study (IS) on detecting synthesized or recorded speech (spoofing) specifically for the Thai language.
+Research project on detecting replayed or synthesized Thai speech for voice-authentication security.
 
-## 🎙️ Project Overview
-Voice authentication systems are vulnerable to spoofing attacks. This project investigates how Thai-specific tonal features and linguistic nuances affect the performance of audio spoofing detection systems. By leveraging Deep Feature Analysis (DFA), we achieved high-accuracy detection capable of distinguishing human speech from various spoofing attacks.
+The work studies whether audio features can distinguish genuine Thai speech from spoofed samples, including replay-style attacks and synthesized voice. The project was developed as an academic independent study and is presented here as a research portfolio artifact.
 
-## 📊 Key Findings
-- **High Detection Accuracy:** Achieved **99%+ accuracy** in controlled environments.
-- **Low Equal Error Rate (EER):** Reduced EER to **< 2%** by optimizing feature extraction for Thai tones.
-- **Robustness:** Tested against Replay attacks and Text-to-Speech (TTS) synthesized voices.
+## Problem
 
-## 📁 Repository Structure
-- `/docs`: Contains the full research report and defense presentation slides.
-- `/notebooks`: Jupyter notebooks covering data preprocessing, model training (using PyCaret), and statistical evaluation.
-- `/models`: Pre-trained models and saved weights.
+Voice authentication can fail when an attacker replays a recording or generates synthetic speech. Thai adds an additional challenge because tonal patterns and pronunciation features can influence the way audio models separate genuine and spoofed samples.
 
-## 🛠️ Tech Stack
-- **Languages:** Python
-- **Libraries:** PyCaret, TensorFlow/Keras, Librosa (Audio analysis), Matplotlib/Seaborn.
-- **Statistical Tools:** DFA (Deep Feature Analysis), EER Calculation.
+## Approach
 
-## 🎓 Academic Context
-This project was part of my Master's Degree (DADS) research. 
-- **Full Report:** [docs/Thai_Speech_Spoofing_Full_Report.pdf](./docs/Thai_Speech_Spoofing_Full_Report.pdf)
-- **Presentation:** [docs/Project_Presentation.pdf](./docs/Project_Presentation.pdf)
+- Extract speech features with audio analysis tooling.
+- Compare genuine and spoofed speech patterns.
+- Train classification models for spoof detection.
+- Evaluate detection performance using accuracy and equal error rate concepts.
+- Document the research process through notebooks, reports, and presentation materials.
 
----
-*Note: This project is strictly for educational and research purposes.*
+## Repository Structure
+
+- `docs/` - research report and presentation assets
+- `notebooks/` - preprocessing, feature extraction, modeling, and evaluation notebooks
+- `_archive/` - archived working materials
+
+## Tech Stack
+
+- Python
+- Librosa
+- TensorFlow / Keras
+- PyCaret
+- pandas / NumPy
+- Matplotlib / Seaborn
+
+## Results Summary
+
+The project reports strong performance in controlled research conditions, including high classification accuracy and low equal error rate. Treat these results as academic experiments rather than a production biometric-security claim.
+
+## How To Review
+
+1. Start with the report and slides in `docs/`.
+2. Review notebooks in `notebooks/` to understand preprocessing, feature extraction, and model evaluation.
+3. Check assumptions and dataset constraints before comparing the reported metrics to production voice-authentication systems.
+
+## Limitations
+
+- The repository is research-oriented, not production-ready.
+- Dataset details and access may be limited by academic or privacy constraints.
+- Real-world spoofing robustness would require broader attack types, recording devices, channels, and background-noise conditions.
